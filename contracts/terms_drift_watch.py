@@ -1,6 +1,6 @@
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 
-# v0.3.0
+# v0.4.0
 import genlayer as gl
 from genlayer.types import *
 import json
@@ -17,13 +17,23 @@ import json
 # From the second snapshot on, the model is also shown the words stored for each topic last time and says, for a topic
 # that was PRESENT and still is, whether the clause is SAME or CHANGED in substance (a new amount, a wider permission,
 # a shorter notice; not a reworded sentence). Everything else is plain code: a topic that was PRESENT and is now
-# ABSENT is REMOVED, one that was ABSENT and is now PRESENT is ADDED, a topic that was or is UNCLEAR is UNKNOWN. A
-# snapshot lists the topics that drifted (CHANGED, ADDED, REMOVED), and the watch keeps every snapshot, so the history
-# of the page stays readable.
+# ABSENT is REMOVED, one that was ABSENT (or UNCLEAR) and is now PRESENT is ADDED, and a topic that is UNCLEAR on either
+# side is otherwise UNKNOWN; all of it subject to the evidence rules below. A snapshot lists the topics that drifted
+# (CHANGED, ADDED, REMOVED), and the watch keeps every snapshot, so the history of the page stays readable.
+#
+# Drift is bound to evidence, not only to the last reading (v0.4.0, after a steward review). A first reading may call a
+# borderline clause PRESENT or ABSENT and still pass the validators, so a later decision must not depend on which one
+# was stored. Each snapshot keeps the page text it was read from (one line, the first 8000 characters), and code checks
+# words against it: a clause whose stored words are still on the page is SAME, never REMOVED; a provision found now whose
+# words were already on the previous page is SAME (and the record is corrected to PRESENT), never ADDED; SAME or CHANGED
+# from the model counts only when the quoted words are new to the page. So on a page whose words did not change, every
+# baseline leads to the same drifted list. The stored page is the leader's; every validator checks that it matches the
+# page it fetched itself, give or take 1 percent of its five-word runs (PAGE_SLACK), so it cannot be invented.
 #
 # What the validators must agree on: that the leader's reading is well formed, that every quotation is really on the
 # page the validator fetched itself, that the list of topics that DRIFTED is exactly the same, and that their own reading
-# finds a provision (PRESENT) on the same topics, give or take two (MAX_SPLIT). Different models read a long legal page
+# finds a provision (PRESENT) on the same topics, give or take two (MAX_SPLIT), and that the page the leader read is the
+# page the validator fetched (PAGE_SLACK). Different models read a long legal page
 # differently at its edges, and asking five of them to agree on all six topics made real snapshots fail on Studio; the
 # list of drifted topics, which is what a snapshot reports, stays exact. A quotation that is not on the page is not an
 # error: that topic is stored as UNCLEAR, because words that are not on the page prove nothing. The page is read as one
@@ -42,6 +52,9 @@ MAX_PAGE = 8000                      # characters of the page that the model is 
 MAX_MODEL = 8000
 MODEL_TRIES = 2
 MAX_SPLIT = 2                        # topics on which a validator's own reading may differ from the leader's
+SHINGLE = 5                          # words in one run when two copies of a page are compared
+PAGE_SLACK = 1                       # percent of five-word runs in which the leader's page may differ from a validator's
+MAX_RESULT = MAX_MODEL + 2 * MAX_PAGE + 200    # the leader's reading plus the page it read, as JSON
 TOPICS = ("FEES", "DATA_SHARING", "DISPUTES", "TERMINATION", "LIABILITY", "RENEWAL")
 STATES = ("PRESENT", "ABSENT", "UNCLEAR")
 DIGITS = "0123456789"
@@ -164,7 +177,7 @@ def _fetch_page(url: str):
         return None
     if not isinstance(body, str) or not body.strip():
         return None
-    return _squash(body)[:MAX_PAGE]               # one line: models copy hard line breaks into their JSON and break it
+    return _squash(body)[:MAX_PAGE].rstrip()      # one line: models copy hard line breaks into their JSON and break it
 
 
 def _on_page(quote: str, page: str) -> bool:
@@ -192,7 +205,8 @@ def _prompt(page: str, previous) -> str:
         "ABSENT or UNCLEAR an empty string.\n"
         "previous_quotes holds, for the topics that were PRESENT last time, the words found then. For a topic that is in "
         "previous_quotes and is PRESENT now, give change: SAME if the provision means the same in substance, CHANGED if "
-        "an amount, a right, a duty, a period or a condition differs (a reworded sentence with the same meaning is SAME). "
+        "an amount, a right, a duty, a period or a condition differs (a reworded sentence with the same meaning is SAME); "
+        "for CHANGED, quote the words as they read now. "
         "For every other topic give change as an empty string.\n"
         "Return exactly this JSON: an object with the six keys FEES, DATA_SHARING, DISPUTES, TERMINATION, LIABILITY, "
         "RENEWAL, each an object with exactly the keys state, quote and change. No other keys.\n"
@@ -245,26 +259,64 @@ def _read(page, previous) -> dict:
                     break
                 topics[topic] = clean
             else:
-                return {"state": "OK", "topics": topics}
+                return {"state": "OK", "topics": topics, "page": page}
         except Exception:
             continue
     return {"state": "ERROR"}
 
 
-def _drift(topic: str, now: dict, previous) -> str:
-    """What happened to a topic since the last snapshot. Plain code except SAME / CHANGED, which the model gave."""
-    if previous is None:
-        return "FIRST"
-    was, is_now = previous[topic]["state"], now["state"]
-    if was == "UNCLEAR" or is_now == "UNCLEAR":
-        return "UNKNOWN"
-    if was == "PRESENT":
-        return now["change"] if is_now == "PRESENT" else "REMOVED"
-    return "ADDED" if is_now == "PRESENT" else "SAME"
+def _shingles(text: str) -> set:
+    words = text.lower().split()
+    if len(words) < SHINGLE:
+        return {" ".join(words)}
+    return {" ".join(words[i:i + SHINGLE]) for i in range(len(words) - SHINGLE + 1)}
 
 
-def _drifts(topics: dict, previous) -> dict:
-    return {topic: _drift(topic, topics[topic], previous) for topic in TOPICS}
+def _close(one: str, other: str) -> bool:
+    """Two copies of a page are the same page: at most PAGE_SLACK percent of their five-word runs differ."""
+    a, b = _shingles(one), _shingles(other)
+    return len(a ^ b) * 100 <= len(a | b) * PAGE_SLACK
+
+
+def _bind(topics: dict, page: str, previous, before):
+    """Each topic's stored entry, its drift, and the evidence rule that decided it when that was not the model.
+
+    `page` is the page read now, `before` the page of the previous snapshot. Plain code except SAME / CHANGED, which the
+    model gives and which counts only for words that are new to the page."""
+    out, drifts, evidence = {}, {}, {}
+    for topic in TOPICS:
+        now = topics[topic]
+        entry, drift, rule = {"state": now["state"], "quote": now["quote"]}, None, None
+        if previous is None:
+            drift = "FIRST"
+        else:
+            was = previous[topic]
+            fresh = now["state"] == "PRESENT" and not _on_page(now["quote"], before or "")
+            if was["state"] == "PRESENT":
+                if now["state"] == "PRESENT":
+                    drift = now["change"] if fresh else "SAME"
+                    if not fresh and now["change"] != "SAME":
+                        rule = "NO_NEW_WORDS"
+                elif _on_page(was["quote"], page):
+                    entry, drift, rule = {"state": "PRESENT", "quote": was["quote"]}, "SAME", "OLD_WORDS_STILL_ON_PAGE"
+                else:
+                    drift = "REMOVED" if now["state"] == "ABSENT" else "UNKNOWN"
+            elif now["state"] == "PRESENT":
+                if fresh:
+                    drift = "ADDED"
+                else:
+                    drift, rule = "SAME", "WORDS_ON_PREVIOUS_PAGE"
+            else:
+                drift = "SAME" if was["state"] == "ABSENT" and now["state"] == "ABSENT" else "UNKNOWN"
+        entry["drift"] = drift
+        out[topic], drifts[topic] = entry, drift
+        if rule is not None:
+            evidence[topic] = rule
+    return out, drifts, evidence
+
+
+def _drifts(topics: dict, page: str, previous, before) -> dict:
+    return _bind(topics, page, previous, before)[1]
 
 
 def _drifted(drifts: dict) -> list:
@@ -277,8 +329,11 @@ def _valid_reading(value, page, previous) -> bool:
         return False
     if value == {"state": "ERROR"}:
         return True
-    if set(value) != {"state", "topics"} or value["state"] != "OK" or not isinstance(value["topics"], dict):
+    if set(value) != {"state", "topics", "page"} or value["state"] != "OK" or not isinstance(value["topics"], dict):
         return False
+    seen = value["page"]
+    if not isinstance(seen, str) or not seen or len(seen) > MAX_PAGE or seen != _squash(seen) or not _close(seen, page):
+        return False                                     # the page the leader read must be the page this validator fetched
     if set(value["topics"]) != set(TOPICS):
         return False
     for topic in TOPICS:
@@ -288,7 +343,7 @@ def _valid_reading(value, page, previous) -> bool:
     return True
 
 
-def _consensus(url: str, previous) -> dict:
+def _consensus(url: str, previous, before) -> dict:
     """Every validator fetches the page itself. They must agree on which topics drifted, and on which topics have a provision, give or take two."""
     def leader() -> str:
         return _canonical(_read(_fetch_page(url), previous))
@@ -297,7 +352,7 @@ def _consensus(url: str, previous) -> dict:
         if not isinstance(result, gl.vm.Return):
             return False
         proposed = result.calldata
-        if not isinstance(proposed, str) or len(proposed) > MAX_MODEL:
+        if not isinstance(proposed, str) or len(proposed) > MAX_RESULT:
             return False
         try:
             parsed = json.loads(proposed)
@@ -313,7 +368,8 @@ def _consensus(url: str, previous) -> dict:
             return parsed["state"] == mine["state"]
         split = sum(1 for t in TOPICS if (parsed["topics"][t]["state"] == "PRESENT") != (mine["topics"][t]["state"] == "PRESENT"))
         return (split <= MAX_SPLIT
-                and _drifted(_drifts(parsed["topics"], previous)) == _drifted(_drifts(mine["topics"], previous)))
+                and _drifted(_drifts(parsed["topics"], parsed["page"], previous, before))   # what will be stored
+                == _drifted(_drifts(mine["topics"], page, previous, before)))
 
     return json.loads(gl.vm.run_nondet_default(leader, validator))
 
@@ -362,14 +418,15 @@ class TermsDriftWatch(gl.contract.Contract):
         if entry["snapshots"] and now < entry["snapshots"][-1]["at"] + SNAPSHOT_GAP:
             raise gl.vm.UserError("snapshot too recent")
         previous = entry["snapshots"][-1]["topics"] if entry["snapshots"] else None
-        reading = _consensus(entry["url"], previous)
+        before = entry.get("page")
+        reading = _consensus(entry["url"], previous, before)
         if reading["state"] != "OK":
             return "UNREADABLE"
-        drifts = _drifts(reading["topics"], previous)
-        topics = {t: {"state": reading["topics"][t]["state"], "quote": reading["topics"][t]["quote"], "drift": drifts[t]}
-                  for t in TOPICS}
+        topics, drifts, evidence = _bind(reading["topics"], reading["page"], previous, before)
         number = len(entry["snapshots"]) + 1
-        entry["snapshots"].append({"number": number, "at": now, "by": _sender(), "topics": topics, "drifted": _drifted(drifts)})
+        entry["snapshots"].append({"number": number, "at": now, "by": _sender(), "topics": topics, "drifted": _drifted(drifts),
+                                   "evidence": evidence, "page_chars": len(reading["page"])})
+        entry["page"] = reading["page"]                 # the words the next snapshot is compared with
         self.watches[watch_id] = json.dumps(entry, sort_keys=True)
         return json.dumps({"id": watch_id, "number": number, "drifted": _drifted(drifts)}, sort_keys=True)
 
