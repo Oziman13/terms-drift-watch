@@ -1,8 +1,7 @@
 """Terms Drift Watch on a local GenLayer network (glsim, 5 validators). A page is watched and read through real consensus
 rounds: the leader and four validators each fetch the page and read it with a (mocked) model, and the contract keeps a
 snapshot only when they agree. Mocks stay installed for a whole simulator run, so a test that changes the page installs new
-mocks between its snapshots. The local simulator ships its own runner hash, so the tests run a copy of the contract with
-only that first line swapped.
+mocks between its snapshots. v0.4.0: a drift needs words that are new to the page, so the drift tests really change the page.
 """
 import json
 from pathlib import Path
@@ -12,7 +11,7 @@ import pytest
 from rpc import RpcError, Sim
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCAL_HASH = "5jycge4q8k23462jtb0b9fyey1s9qz928sz2nbrd9mg4sxqg2qng"
+LOCAL_HASH = "kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0"   # the published runner
 TOPICS = ("FEES", "DATA_SHARING", "DISPUTES", "TERMINATION", "LIABILITY", "RENEWAL")
 ALICE = "0x3333333333333333333333333333333333333333"
 BOB = "0x4444444444444444444444444444444444444444"
@@ -93,9 +92,9 @@ def test_the_first_snapshot_reads_all_six_topics_after_consensus(sim):
 
 
 def test_a_clause_the_model_calls_changed_is_a_drift_in_the_second_snapshot(sim):
-    later = reading(Q1, {t: "SAME" for t in TOPICS} | {"FEES": "CHANGED"})
-    contract, wid = start(sim, later=later)
+    contract, wid = start(sim)
     sim.call(contract, "snapshot", [wid], BOB)
+    install(sim, PAGE2, later=reading(Q2, {t: "SAME" for t in TOPICS} | {"FEES": "CHANGED"}))   # the fee really changed
     sim.set_time(T1)
     assert json.loads(sim.call(contract, "snapshot", [wid], BOB)) == {"id": wid, "number": 2, "drifted": ["FEES"]}
     drift = sim.read_json(contract, "get_drift_json", [wid])
@@ -104,8 +103,9 @@ def test_a_clause_the_model_calls_changed_is_a_drift_in_the_second_snapshot(sim)
 
 def test_a_removed_clause_is_found_by_the_second_snapshot(sim):
     later = reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING={"state": "ABSENT", "quote": "", "change": ""})
-    contract, wid = start(sim, later=later)
+    contract, wid = start(sim)
     sim.call(contract, "snapshot", [wid], BOB)
+    install(sim, PAGE1.replace(Q1["DATA_SHARING"], "There is nothing on this here"), later=later)   # the clause is gone
     sim.set_time(T1)
     assert json.loads(sim.call(contract, "snapshot", [wid], BOB))["drifted"] == ["DATA_SHARING"]
     assert sim.read_json(contract, "get_watch_json", [wid])["snapshots"][1]["topics"]["DATA_SHARING"]["drift"] == "REMOVED"
@@ -128,3 +128,27 @@ def test_the_rules_hold_on_the_network(sim):
     with pytest.raises(RpcError):
         sim.call(contract, "snapshot", [wid], BOB)                                         # a minute has not passed
     assert sim.read(contract, "get_count") == 1
+
+
+def test_the_steward_example_on_the_network_an_unchanged_fee_clause_is_not_added(sim):
+    """The first snapshot stores FEES as ABSENT; the page does not change and the next reading finds the fee clause. v0.3.0
+    reported FEES as ADDED; the words were on the previous page, so v0.4.0 records SAME and corrects FEES to PRESENT."""
+    absent = {"state": "ABSENT", "quote": "", "change": ""}
+    contract, wid = start(sim, first=reading(Q1, FEES=absent), later=reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"}))
+    sim.call(contract, "snapshot", [wid], BOB)
+    sim.set_time(T1)
+    assert json.loads(sim.call(contract, "snapshot", [wid], BOB))["drifted"] == []
+    second = sim.read_json(contract, "get_watch_json", [wid])["snapshots"][1]
+    assert second["topics"]["FEES"] == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+    assert second["evidence"] == {"FEES": "WORDS_ON_PREVIOUS_PAGE"}
+
+
+def test_the_steward_example_on_the_network_an_unchanged_fee_clause_is_not_removed(sim):
+    absent = {"state": "ABSENT", "quote": "", "change": ""}
+    contract, wid = start(sim, later=reading(Q1, {t: "SAME" for t in TOPICS}, FEES=absent))
+    sim.call(contract, "snapshot", [wid], BOB)
+    sim.set_time(T1)
+    assert json.loads(sim.call(contract, "snapshot", [wid], BOB))["drifted"] == []
+    second = sim.read_json(contract, "get_watch_json", [wid])["snapshots"][1]
+    assert second["topics"]["FEES"] == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+    assert second["evidence"] == {"FEES": "OLD_WORDS_STILL_ON_PAGE"}

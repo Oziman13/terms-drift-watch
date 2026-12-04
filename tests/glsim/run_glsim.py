@@ -2,9 +2,39 @@
 
 glsim moves the VM clock with sim_setTime, but contracts read gl.message.raw["datetime"], which the simulator does not
 refresh. This launcher copies the VM time into it on every refresh, exactly like the direct-mode tests do by hand.
-Nothing else is changed.
+It also hands a JSON model answer to the runner as text, as the real GenVM host does (see tests/direct/conftest.py), and
+makes sim_installMocks replace the installed mocks instead of adding to them (glsim 0.30 kept the old page first, so a
+test could not change the page between two snapshots). Nothing else is changed.
 """
+import json
 import sys
+
+import gltest.direct.wasi_mock as wasi_mock
+
+_original_llm = wasi_mock._handle_llm_request
+
+
+def _as_text(vm, data):
+    result = _original_llm(vm, data)
+    if isinstance(result, dict) and "ok" in result and not isinstance(result["ok"], str):
+        result = {"ok": json.dumps(result["ok"])}
+    return result
+
+
+wasi_mock._handle_llm_request = _as_text
+
+import glsim.server as glsim_server  # noqa: E402
+
+_original_install = glsim_server.RPC_METHODS["sim_installMocks"]
+
+
+def _install_replacing(state, engine, params):
+    for name in ("_web_mocks", "_web_mocks_hit", "_llm_mocks", "_llm_mocks_hit"):
+        getattr(engine.vm, name).clear()
+    return _original_install(state, engine, params)
+
+
+glsim_server.RPC_METHODS["sim_installMocks"] = _install_replacing
 
 from gltest.direct.vm import VMContext
 
