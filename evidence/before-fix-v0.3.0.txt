@@ -1,0 +1,9 @@
+Tests added for the steward review, run against v0.3.0 (before the fix). Direct mode first, then the 5-validator network (glsim).
+FAILED tests/direct/test_terms_drift_watch.py::test_an_unchanged_fee_clause_never_drifts_whatever_the_baseline[PRESENT-ABSENT]
+FAILED tests/direct/test_terms_drift_watch.py::test_an_unchanged_fee_clause_never_drifts_whatever_the_baseline[ABSENT-PRESENT]
+FAILED tests/direct/test_terms_drift_watch.py::test_the_steward_example_absent_then_present_on_the_same_page_is_not_added
+FAILED tests/direct/test_terms_drift_watch.py::test_the_steward_example_present_then_absent_on_the_same_page_is_not_removed
+4 failed, 7 passed, 230 deselected in 3.75s
+FAILED tests/glsim/test_terms_drift_watch_network.py::test_the_steward_example_on_the_network_an_unchanged_fee_clause_is_not_added
+FAILED tests/glsim/test_terms_drift_watch_network.py::test_the_steward_example_on_the_network_an_unchanged_fee_clause_is_not_removed
+2 failed, 5 deselected in 3.24s
