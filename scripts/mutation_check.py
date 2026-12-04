@@ -80,17 +80,56 @@ MUTANTS = [
     ("number off by one", 'number = len(entry["snapshots"]) + 1', 'number = len(entry["snapshots"])', 1),
     ("snapshot sender not recorded", '"at": now, "by": _sender(), "topics"', '"at": now, "by": "", "topics"', 1),
     ("snapshot time not recorded", '"at": now, "by": _sender(), "topics"', '"at": 0, "by": _sender(), "topics"', 1),
-    ("drift not stored", '"quote": reading["topics"][t]["quote"], "drift": drifts[t]}', '"quote": reading["topics"][t]["quote"], "drift": "SAME"}', 1),
-    ("quote not stored", '"state": reading["topics"][t]["state"], "quote": reading["topics"][t]["quote"]', '"state": reading["topics"][t]["state"], "quote": ""', 1),
-    ("drifted list wrong", '"drifted": _drifted(drifts)})\n        self.watches', '"drifted": []})\n        self.watches', 1),
+    ("drift not stored", 'entry["drift"] = drift', 'entry["drift"] = "SAME"', 1),
+    ("quote not stored", 'entry, drift, rule = {"state": now["state"], "quote": now["quote"]}, None, None', 'entry, drift, rule = {"state": now["state"], "quote": ""}, None, None', 1),
+    ("state not stored", 'entry, drift, rule = {"state": now["state"], "quote": now["quote"]}, None, None', 'entry, drift, rule = {"state": "PRESENT", "quote": now["quote"]}, None, None', 1),
+    ("drifted list wrong", '"drifted": _drifted(drifts),\n', '"drifted": [],\n', 1),
     ("returned drifted wrong", 'return json.dumps({"id": watch_id, "number": number, "drifted": _drifted(drifts)}', 'return json.dumps({"id": watch_id, "number": number, "drifted": []}', 1),
-    ("first has no label", 'return "FIRST"', 'return "SAME"', 1),
-    ("unclear before is known", 'if was == "UNCLEAR" or is_now == "UNCLEAR":', 'if is_now == "UNCLEAR":', 1),
-    ("unclear now is known", 'if was == "UNCLEAR" or is_now == "UNCLEAR":', 'if was == "UNCLEAR":', 1),
-    ("removed is a change", 'return now["change"] if is_now == "PRESENT" else "REMOVED"', 'return now["change"] if is_now == "PRESENT" else "SAME"', 1),
-    ("change ignored", 'return now["change"] if is_now == "PRESENT"', 'return "SAME" if is_now == "PRESENT"', 1),
-    ("added is the same", 'return "ADDED" if is_now == "PRESENT" else "SAME"', 'return "SAME"', 1),
-    ("absent twice is added", 'return "ADDED" if is_now == "PRESENT" else "SAME"', 'return "ADDED"', 1),
+    ("first has no label", 'drift = "FIRST"', 'drift = "SAME"', 1),
+    # v0.4.0: drift bound to evidence
+    ("changed counts without new words", 'drift = now["change"] if fresh else "SAME"', 'drift = now["change"]', 1),
+    ("change ignored", 'drift = now["change"] if fresh else "SAME"', 'drift = "SAME"', 1),
+    ("no-new-words rule not recorded", 'rule = "NO_NEW_WORDS"', 'rule = None', 1),
+    ("no-new-words rule recorded for same", 'if not fresh and now["change"] != "SAME":', 'if not fresh:', 1),
+    ("old words still on page ignored", 'elif _on_page(was["quote"], page):', 'elif False:', 1),
+    ("old words looked for on the previous page", 'elif _on_page(was["quote"], page):', 'elif _on_page(was["quote"], before or ""):', 1),
+    ("kept clause stores the new quote", 'entry, drift, rule = {"state": "PRESENT", "quote": was["quote"]}, "SAME", "OLD_WORDS_STILL_ON_PAGE"', 'entry, drift, rule = {"state": "PRESENT", "quote": now["quote"]}, "SAME", "OLD_WORDS_STILL_ON_PAGE"', 1),
+    ("kept clause stays absent", 'entry, drift, rule = {"state": "PRESENT", "quote": was["quote"]}, "SAME", "OLD_WORDS_STILL_ON_PAGE"', 'entry, drift, rule = {"state": now["state"], "quote": was["quote"]}, "SAME", "OLD_WORDS_STILL_ON_PAGE"', 1),
+    ("old-words rule not recorded", '"SAME", "OLD_WORDS_STILL_ON_PAGE"', '"SAME", None', 1),
+    ("removed is the same", 'drift = "REMOVED" if now["state"] == "ABSENT" else "UNKNOWN"', 'drift = "SAME" if now["state"] == "ABSENT" else "UNKNOWN"', 1),
+    ("unclear now is removed", 'drift = "REMOVED" if now["state"] == "ABSENT" else "UNKNOWN"', 'drift = "REMOVED"', 1),
+    ("added is the same", 'drift = "ADDED"\n', 'drift = "SAME"\n', 1),
+    ("words on the previous page are added", 'drift, rule = "SAME", "WORDS_ON_PREVIOUS_PAGE"', 'drift, rule = "ADDED", None', 1),
+    ("previous-page rule not recorded", 'drift, rule = "SAME", "WORDS_ON_PREVIOUS_PAGE"', 'drift, rule = "SAME", None', 1),
+    ("every present word is fresh", 'fresh = now["state"] == "PRESENT" and not _on_page(now["quote"], before or "")', 'fresh = now["state"] == "PRESENT"', 1),
+    ("fresh looked for on the current page", 'not _on_page(now["quote"], before or "")', 'not _on_page(now["quote"], page)', 1),
+    ("absent twice is unknown", 'drift = "SAME" if was["state"] == "ABSENT" and now["state"] == "ABSENT" else "UNKNOWN"', 'drift = "UNKNOWN"', 1),
+    ("unclear then absent is the same", 'drift = "SAME" if was["state"] == "ABSENT" and now["state"] == "ABSENT" else "UNKNOWN"', 'drift = "SAME" if now["state"] == "ABSENT" else "UNKNOWN"', 1),
+    ("absent then unclear is the same", 'drift = "SAME" if was["state"] == "ABSENT" and now["state"] == "ABSENT" else "UNKNOWN"', 'drift = "SAME" if was["state"] == "ABSENT" else "UNKNOWN"', 1),
+    ("evidence not stored", '"evidence": evidence,', '"evidence": {},', 1),
+    ("page not kept for the next snapshot", 'entry["page"] = reading["page"]', 'entry["page"] = None', 1),
+    ("page size not recorded", '"page_chars": len(reading["page"])', '"page_chars": 0', 1),
+    ("previous page ignored", 'before = entry.get("page")', 'before = None', 1),
+    ("stored drift bound to the page itself", '_bind(reading["topics"], reading["page"], previous, before)', '_bind(reading["topics"], reading["page"], previous, reading["page"])', 1),
+    ("leader page not returned", '"topics": topics, "page": page}', '"topics": topics, "page": ""}', 1),
+    ("leader page not checked", 'or not _close(seen, page):', ':', 1),
+    ("leader page not one line", 'or seen != _squash(seen) or', 'or', 1),
+    ("leader page length unchecked", 'or len(seen) > MAX_PAGE or', 'or', 1),
+    ("run of 4 words", "SHINGLE = 5 ", "SHINGLE = 4 ", 1),
+    ("run of 6 words", "SHINGLE = 5 ", "SHINGLE = 6 ", 1),
+    ("no page slack", "PAGE_SLACK = 1 ", "PAGE_SLACK = 0 ", 1),
+    ("2 percent page slack", "PAGE_SLACK = 1 ", "PAGE_SLACK = 2 ", 1),
+    ("slack strict", "<= len(a | b) * PAGE_SLACK", "< len(a | b) * PAGE_SLACK", 1),
+    ("slack against the leader page only", "<= len(a | b) * PAGE_SLACK", "<= len(a) * PAGE_SLACK", 1),
+    ("slack against the validator page only", "<= len(a | b) * PAGE_SLACK", "<= len(b) * PAGE_SLACK", 1),
+    ("planted words allowed", "len(a ^ b) * 100", "len(b - a) * 100", 1),
+    ("hidden words allowed", "len(a ^ b) * 100", "len(a - b) * 100", 1),
+    ("runs case sensitive", "words = text.lower().split()", "words = text.split()", 1),
+    ("short page has no runs", 'return {" ".join(words)}', "return set()", 1),
+    ("validator binds the leader reading on its own page", '_drifts(parsed["topics"], parsed["page"], previous, before))', '_drifts(parsed["topics"], page, previous, before))', 1),
+    ("cut page keeps a trailing space", "return _squash(body)[:MAX_PAGE].rstrip()", "return _squash(body)[:MAX_PAGE]", 1),
+    ("result limit 1 less", "MAX_RESULT = MAX_MODEL + 2 * MAX_PAGE + 200", "MAX_RESULT = MAX_MODEL + 2 * MAX_PAGE + 199", 1),
+    ("result limit 1 more", "MAX_RESULT = MAX_MODEL + 2 * MAX_PAGE + 200", "MAX_RESULT = MAX_MODEL + 2 * MAX_PAGE + 201", 1),
     ("same is not a drift", 'if drifts[topic] in ("CHANGED", "ADDED", "REMOVED")', 'if drifts[topic] in ("CHANGED", "ADDED")', 1),
     ("added is not a drift", '("CHANGED", "ADDED", "REMOVED")', '("CHANGED", "REMOVED")', 1),
     ("removed is not a drift", '("CHANGED", "ADDED", "REMOVED")', '("CHANGED", "ADDED")', 1),
@@ -123,7 +162,7 @@ MUTANTS = [
     ("answer length unchecked", "if len(raw) > MAX_MODEL:\n                    continue", "if False:\n                    continue", 1),
     ("previous quotes shown for all", 'if previous is not None and previous[topic]["state"] == "PRESENT":\n            before[topic]', 'if previous is not None:\n            before[topic]', 1),
     ("previous quotes never shown", 'if previous is not None and previous[topic]["state"] == "PRESENT":\n            before[topic]', 'if False:\n            before[topic]', 1),
-    ("validator takes any leader text", "if not isinstance(proposed, str) or len(proposed) > MAX_MODEL:\n            return False", "if not isinstance(proposed, str):\n            return False", 1),
+    ("validator takes any leader text", "if not isinstance(proposed, str) or len(proposed) > MAX_RESULT:\n            return False", "if not isinstance(proposed, str):\n            return False", 1),
     ("validator takes only a return", "if not isinstance(result, gl.vm.Return):\n            return False", "if False:\n            return False", 1),
     ("validator takes any unreadable page", 'return parsed == {"state": "ERROR"}', "return True", 1),
     ("validator skips the shape check", "if not _valid_reading(parsed, page, previous):\n            return False", "if not isinstance(parsed, dict):\n            return False", 1),
@@ -133,8 +172,9 @@ MUTANTS = [
     ("split limit 1", "MAX_SPLIT = 2  ", "MAX_SPLIT = 1  ", 1),
     ("split limit 2 not allowed", "split <= MAX_SPLIT", "split < MAX_SPLIT", 1),
     ("split counts nothing", "if (parsed[\"topics\"][t][\"state\"] == \"PRESENT\") != (mine[\"topics\"][t][\"state\"] == \"PRESENT\"))", "if False)", 1),
-    ("validator ignores the drifted list", "and _drifted(_drifts(parsed[\"topics\"], previous)) == _drifted(_drifts(mine[\"topics\"], previous)))", ")", 1),
-    ("validator drifted list without previous", "_drifted(_drifts(parsed[\"topics\"], previous)) == _drifted(_drifts(mine[\"topics\"], previous))", "_drifted(_drifts(parsed[\"topics\"], None)) == _drifted(_drifts(mine[\"topics\"], None))", 1),
+    ("validator ignores the drifted list", "\n                and _drifted(_drifts(parsed[\"topics\"], parsed[\"page\"], previous, before))   # what will be stored\n                == _drifted(_drifts(mine[\"topics\"], page, previous, before)))", ")", 1),
+    ("validator drifted list without previous", "_drifts(parsed[\"topics\"], parsed[\"page\"], previous, before))   # what will be stored\n                == _drifted(_drifts(mine[\"topics\"], page, previous, before))", "_drifts(parsed[\"topics\"], parsed[\"page\"], None, before))   # what will be stored\n                == _drifted(_drifts(mine[\"topics\"], page, None, before))", 1),
+    ("validator drift without the previous page", "_drifts(parsed[\"topics\"], parsed[\"page\"], previous, before))   # what will be stored\n                == _drifted(_drifts(mine[\"topics\"], page, previous, before))", "_drifts(parsed[\"topics\"], parsed[\"page\"], previous, None))   # what will be stored\n                == _drifted(_drifts(mine[\"topics\"], page, previous, None))", 1),
     ("valid reading allows a changed quote", 'if clean is None or clean != value["topics"][topic]:', "if clean is None:", 1),
     ("valid reading allows any state", 'value["state"] != "OK" or not isinstance(value["topics"], dict)', 'not isinstance(value["topics"], dict)', 1),
     ("valid reading topics not exact", 'if set(value["topics"]) != set(TOPICS):\n        return False', "if False:\n        return False", 1),
@@ -152,14 +192,24 @@ MUTANTS = [
     ("drift view wrong list", 'for s in entry["snapshots"] if topic in s["drifted"]]', 'for s in entry["snapshots"] if topic not in s["drifted"]]', 1),
     ("summary count wrong", '"snapshots": len(watch["snapshots"])', '"snapshots": 1', 1),
     ("summary drift wrong", '"latest_drifted": last["drifted"] if last else None', '"latest_drifted": None', 1),
+    # (v0.4.0, left out as equivalent: the empty-page and is-a-string checks on the leader's page. An empty or non-text page is
+    #  never within PAGE_SLACK of the page a validator fetched, which is never empty, and a non-text page makes the check raise,
+    #  which a validator counts as disagreeing; so removing either check changes no outcome. A missing "page" key is refused by
+    #  the exact key set, and without that check it would raise in the same way.)
     ("time parsing ignores the offset", "+ int(clock[0:2]) * 3600 + int(clock[3:5]) * 60 + int(clock[6:8]) - offset)", "+ int(clock[0:2]) * 3600 + int(clock[3:5]) * 60 + int(clock[6:8]))", 1),
 ]
 
 
+# A quick pass over the tests most likely to fail first; a mutant they miss still meets every test in the full pass. Any
+# failing test counts the same, so this only saves time.
+QUICK = "steward or baseline or words or page or drift or validator or quote"
+
+
 def run_tests(directory: Path) -> bool:
-    result = subprocess.run([sys.executable, "-m", "pytest", "tests/direct", "-q", "-x", "-p", "no:cacheprovider"],
-                            cwd=directory, capture_output=True, text=True)
-    return result.returncode == 0
+    base = [sys.executable, "-m", "pytest", "tests/direct", "-q", "-x", "-p", "no:cacheprovider"]
+    if subprocess.run(base + ["-k", QUICK], cwd=directory, capture_output=True, text=True).returncode not in (0, 5):
+        return False
+    return subprocess.run(base, cwd=directory, capture_output=True, text=True).returncode == 0
 
 
 def main() -> int:
