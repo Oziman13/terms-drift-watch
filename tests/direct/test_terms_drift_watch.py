@@ -1,8 +1,8 @@
-"""Terms Drift Watch v0.3.0 tests (genlayer-test direct mode, in-memory; the web and the model are mocked).
+"""Terms Drift Watch v0.4.0 tests (genlayer-test direct mode, in-memory; the web and the model are mocked).
 
 Run from the repository root:  python3 -m pytest tests/direct
-The contract file carries the runner hash of the published GenVM; the local test harness ships its own, so the tests run a
-copy of the same file with only that first line swapped (build/terms_drift_watch_local.py, never committed).
+The tests run a copy of the contract (build/terms_drift_watch_local.py, never committed) on the published runner hash, the
+same one the contract's first line names. conftest.py hands the runner a JSON model answer as text, as the real host does.
 """
 
 import json
@@ -14,7 +14,7 @@ import pytest
 from gltest.direct import create_address
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCAL_HASH = "5jycge4q8k23462jtb0b9fyey1s9qz928sz2nbrd9mg4sxqg2qng"
+LOCAL_HASH = "kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0"
 
 
 def build_local():
@@ -85,6 +85,20 @@ PAGE1 = ("Example Service Terms. 1. Fees. " + Q1["FEES"] + ". 2. Data. " + Q1["D
          + ". 4. Termination. " + Q1["TERMINATION"] + ". 5. Liability. " + Q1["LIABILITY"] + ". 6. Renewal. " + Q1["RENEWAL"] + ".")
 Q2 = dict(Q1, FEES="You pay 12 euros per month for the Plus plan")
 PAGE2 = PAGE1.replace(Q1["FEES"], Q2["FEES"]).replace(". 2. Data. " + Q1["DATA_SHARING"] + ".", ". 2. Data. We never share personal data.")
+PAGE_FEES = PAGE1.replace(Q1["FEES"], Q2["FEES"])                                     # only the fee changed
+Q3 = dict(Q1, RENEWAL="Your plan renews automatically each year until you cancel by email")
+
+
+def changed(page, *topics_):
+    """PAGE with the clauses of `topics_` rewritten (FEES -> Q2, RENEWAL -> Q3) or, for the others, removed."""
+    for t in topics_:
+        if t == "FEES":
+            page = page.replace(Q1["FEES"], Q2["FEES"])
+        elif t == "RENEWAL":
+            page = page.replace(Q1["RENEWAL"], Q3["RENEWAL"])
+        else:
+            page = page.replace(Q1[t], "There is nothing on this here")
+    return page
 
 
 def topic(state="PRESENT", quote="", change=""):
@@ -282,7 +296,9 @@ def test_a_quote_of_300_characters_is_fine_and_301_is_not(direct_vm, direct_depl
     set_time(direct_vm, 100)
     serve(direct_vm, page, reading(Q1, {t: "SAME" for t in TOPICS}, FEES=topic("PRESENT", q301, "SAME")))
     assert json.loads(snap(c, wid))["number"] == 2
-    assert fees_of(c, wid, 2) == {"state": "UNCLEAR", "quote": "", "drift": "UNKNOWN"}      # 301 characters is too long to count
+    # 301 characters is too long to count: the model's FEES is UNCLEAR, and the 300-character words still on the page keep it
+    assert fees_of(c, wid, 2) == {"state": "PRESENT", "quote": q300, "drift": "SAME"}
+    assert watch_of(c, wid)["snapshots"][1]["evidence"] == {"FEES": "OLD_WORDS_STILL_ON_PAGE"}
 
 
 @pytest.mark.parametrize("quote", ["short one", "x" * 11])
@@ -455,8 +471,11 @@ def test_absent_before_and_now_is_the_same(direct_vm, direct_deploy, direct_owne
     assert out["drifted"] == [] and last_topics(c, wid)["DATA_SHARING"]["drift"] == "SAME"
 
 
-@pytest.mark.parametrize("before,now", [("UNCLEAR", "PRESENT"), ("UNCLEAR", "ABSENT"), ("UNCLEAR", "UNCLEAR"), ("PRESENT", "UNCLEAR"), ("ABSENT", "UNCLEAR")])
-def test_an_unclear_topic_on_either_side_is_unknown(direct_vm, direct_deploy, direct_owner, before, now):
+@pytest.mark.parametrize("before,now,drift", [("UNCLEAR", "PRESENT", "SAME"), ("UNCLEAR", "ABSENT", "UNKNOWN"),
+                                              ("UNCLEAR", "UNCLEAR", "UNKNOWN"), ("PRESENT", "UNCLEAR", "SAME"),
+                                              ("ABSENT", "UNCLEAR", "UNKNOWN")])
+def test_an_unclear_topic_on_either_side_is_unknown(direct_vm, direct_deploy, direct_owner, before, now, drift):
+    """v0.4.0: on the same page, words that were already there settle it as SAME (UNCLEAR->PRESENT, PRESENT->UNCLEAR)."""
     def one(state):
         return topic(state, Q1["LIABILITY"] if state == "PRESENT" else "")
     first = reading(LIABILITY=one(before))
@@ -465,13 +484,15 @@ def test_an_unclear_topic_on_either_side_is_unknown(direct_vm, direct_deploy, di
     if before == "PRESENT" and now == "PRESENT":
         changes["LIABILITY"] = "SAME"
     out = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, changes, LIABILITY=one(now))))
-    assert out["drifted"] == [] and last_topics(c, wid)["LIABILITY"]["drift"] == "UNKNOWN"
+    assert out["drifted"] == [] and last_topics(c, wid)["LIABILITY"]["drift"] == drift
 
 
 def test_several_drifts_are_listed_in_topic_order(direct_vm, direct_deploy, direct_owner):
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
-    reply = reading(Q1, {t: "SAME" for t in TOPICS} | {"RENEWAL": "CHANGED", "FEES": "CHANGED"}, DISPUTES=topic("ABSENT"))
-    assert json.loads(second(direct_vm, c, wid, PAGE1, reply))["drifted"] == ["FEES", "DISPUTES", "RENEWAL"]
+    quotes = dict(Q1, FEES=Q2["FEES"], RENEWAL=Q3["RENEWAL"])
+    reply = reading(quotes, {t: "SAME" for t in TOPICS} | {"RENEWAL": "CHANGED", "FEES": "CHANGED"}, DISPUTES=topic("ABSENT"))
+    page = changed(PAGE1, "FEES", "RENEWAL", "DISPUTES")
+    assert json.loads(second(direct_vm, c, wid, page, reply))["drifted"] == ["FEES", "DISPUTES", "RENEWAL"]
 
 
 def test_a_third_snapshot_compares_with_the_second_not_the_first(direct_vm, direct_deploy, direct_owner):
@@ -584,8 +605,12 @@ def test_two_watches_do_not_mix(direct_vm, direct_deploy, direct_owner):
 
 # -- validators ---------------------------------------------------------------------------------------------------------------
 
-def lead(reading_):
-    return json.dumps({"state": "OK", "topics": reading_}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+ONE_LINE_PAGE1 = " ".join(PAGE1.split())
+
+
+def lead(reading_, page=PAGE1):
+    return json.dumps({"state": "OK", "topics": reading_, "page": " ".join(page.split())},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def test_a_validator_accepts_the_identical_reading(direct_vm, direct_deploy, direct_owner):
@@ -616,8 +641,9 @@ def test_at_most_two_topics_may_be_read_differently(direct_vm, direct_deploy, di
 
 def test_a_split_never_hides_a_different_list_of_drifted_topics(direct_vm, direct_deploy, direct_owner):
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
-    second(direct_vm, c, wid, PAGE1, SAME_ALL)                              # the leader saw nothing drift
-    serve(direct_vm, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("ABSENT")))   # this validator sees a clause gone
+    page = changed(PAGE1, "DATA_SHARING")
+    second(direct_vm, c, wid, page, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("UNCLEAR")))   # the leader: unsure
+    serve(direct_vm, page, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("ABSENT")))   # this validator sees it gone
     assert direct_vm.run_validator() is False
 
 
@@ -632,8 +658,11 @@ def test_a_split_that_leaves_the_drifted_list_unchanged_is_accepted(direct_vm, d
 @pytest.mark.parametrize("t", TOPICS)
 def test_a_validator_rejects_a_different_change_on_any_topic(direct_vm, direct_deploy, direct_owner, t):
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
-    second(direct_vm, c, wid, PAGE1, SAME_ALL)
-    serve(direct_vm, PAGE1, reading(Q1, {x: ("CHANGED" if x == t else "SAME") for x in TOPICS}))
+    new = "This clause was rewritten on the " + t.lower() + " topic today"
+    page = PAGE1.replace(Q1[t], new)
+    quotes = dict(Q1, **{t: new})
+    second(direct_vm, c, wid, page, reading(quotes, {x: "SAME" for x in TOPICS}))          # the leader: reworded, same meaning
+    serve(direct_vm, page, reading(quotes, {x: ("CHANGED" if x == t else "SAME") for x in TOPICS}))
     assert direct_vm.run_validator() is False
 
 
@@ -688,6 +717,8 @@ def test_two_errors_agree_and_an_error_against_a_reading_does_not(direct_vm, dir
 ])
 def test_a_validator_rejects_a_leader_reading_that_is_malformed(direct_vm, direct_deploy, direct_owner, fake):
     first_snapshot(direct_vm, direct_deploy, direct_owner)
+    if isinstance(fake, dict) and "topics" in fake:
+        fake = dict(fake, page=ONE_LINE_PAGE1)        # v0.4.0: with the right page, so only the malformed part is judged
     assert direct_vm.run_validator(leader_result=json.dumps(fake)) is False
 
 
@@ -707,8 +738,8 @@ def test_views_say_none_for_what_is_not_there(direct_vm, direct_deploy, direct_o
 
 def test_the_drift_view_follows_each_topic_through_the_snapshots(direct_vm, direct_deploy, direct_owner):
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
-    second(direct_vm, c, wid, PAGE1, reading(Q1, {x: "SAME" for x in TOPICS} | {"FEES": "CHANGED"}), at=100)
-    second(direct_vm, c, wid, PAGE1, reading(Q1, {x: "SAME" for x in TOPICS}, DISPUTES=topic("ABSENT")), at=200)
+    second(direct_vm, c, wid, PAGE_FEES, reading(Q2, {x: "SAME" for x in TOPICS} | {"FEES": "CHANGED"}), at=100)
+    second(direct_vm, c, wid, changed(PAGE_FEES, "DISPUTES"), reading(Q2, {x: "SAME" for x in TOPICS}, DISPUTES=topic("ABSENT")), at=200)
     out = json.loads(c.get_drift_json(wid))
     assert out["snapshots"] == 3 and set(out["topics"]) == set(TOPICS)
     assert out["topics"]["FEES"]["drifted_in"] == [2]
@@ -739,7 +770,7 @@ def test_the_page_lists_summaries_oldest_first(direct_vm, direct_deploy, direct_
 def test_the_page_shows_the_latest_drift(direct_vm, direct_deploy, direct_owner):
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
     assert json.loads(c.get_page_json(0, 1))[0]["latest_drifted"] == [] and json.loads(c.get_page_json(0, 1))[0]["snapshots"] == 1
-    second(direct_vm, c, wid, PAGE1, reading(Q1, {x: "SAME" for x in TOPICS} | {"FEES": "CHANGED"}))
+    second(direct_vm, c, wid, PAGE_FEES, reading(Q2, {x: "SAME" for x in TOPICS} | {"FEES": "CHANGED"}))
     assert json.loads(c.get_page_json(0, 1))[0]["latest_drifted"] == ["FEES"]
 
 
@@ -788,7 +819,7 @@ def test_a_validator_applies_the_same_quote_limits(direct_vm, direct_deploy, dir
     wid = start(c)
     serve(direct_vm, LONG_PAGE, only_fees(LONG_PAGE[:12]))
     snap(c, wid)
-    assert direct_vm.run_validator(leader_result=lead(only_fees(LONG_PAGE[:length]))) is settles
+    assert direct_vm.run_validator(leader_result=lead(only_fees(LONG_PAGE[:length]), LONG_PAGE)) is settles
 
 
 @pytest.mark.parametrize("quote,settles", [("ABCDEFGHIJKL", True), ("ABCDEFGHIJKLM", False)])
@@ -827,10 +858,13 @@ def test_a_model_answer_may_be_8000_characters_and_no_more(direct_vm, direct_dep
     assert (json.loads(out)["number"] == 1) if settles else (out == "UNREADABLE" and len(log) == 2)
 
 
-def test_a_validator_takes_a_leader_text_of_8000_characters_and_no_more(direct_vm, direct_deploy, direct_owner):
+MAX_RESULT = 8000 + 2 * 8000 + 200                                     # the reading plus the page it was read from
+
+
+def test_a_validator_takes_a_leader_text_up_to_the_result_limit_and_no_more(direct_vm, direct_deploy, direct_owner):
     first_snapshot(direct_vm, direct_deploy, direct_owner)
-    assert direct_vm.run_validator(leader_result=padded(lead(FIRST), 8000)) is True
-    assert direct_vm.run_validator(leader_result=padded(lead(FIRST), 8001)) is False
+    assert direct_vm.run_validator(leader_result=padded(lead(FIRST), MAX_RESULT)) is True
+    assert direct_vm.run_validator(leader_result=padded(lead(FIRST), MAX_RESULT + 1)) is False
 
 
 def test_a_validator_refuses_a_leader_that_failed_or_returned_something_else(direct_vm, direct_deploy, direct_owner):
@@ -895,7 +929,7 @@ def test_a_validator_refuses_a_quote_that_is_not_stored_in_its_clean_form(direct
 @pytest.mark.parametrize("state", ["DONE", "ERROR", "ok", ""])
 def test_a_validator_refuses_a_leader_state_that_is_not_ok(direct_vm, direct_deploy, direct_owner, state):
     first_snapshot(direct_vm, direct_deploy, direct_owner)
-    fake = {"state": state, "topics": FIRST}
+    fake = {"state": state, "topics": FIRST, "page": ONE_LINE_PAGE1}
     assert direct_vm.run_validator(leader_result=json.dumps(fake)) is False
 
 
@@ -999,10 +1033,17 @@ def test_a_bad_quote_does_not_spoil_the_other_topics(direct_vm, direct_deploy, d
     assert all(topics[t]["state"] == "PRESENT" and topics[t]["quote"] == Q1[t] for t in TOPICS if t != "FEES")
 
 
-def test_a_topic_whose_quote_was_dropped_is_unknown_next_time_not_changed(direct_vm, direct_deploy, direct_owner):
+def test_a_made_up_quote_cannot_drop_a_clause_whose_words_are_still_there(direct_vm, direct_deploy, direct_owner):
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
     reply = reading(Q1, {t: "SAME" for t in TOPICS}, FEES=topic("PRESENT", "made up words that are not on the page", "CHANGED"))
     out = json.loads(second(direct_vm, c, wid, PAGE1, reply))
+    assert out["drifted"] == [] and fees_of(c, wid, 2) == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+
+
+def test_a_topic_whose_quote_was_dropped_on_a_changed_page_is_unknown_not_changed(direct_vm, direct_deploy, direct_owner):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    reply = reading(Q2, {t: "SAME" for t in TOPICS}, FEES=topic("PRESENT", "made up words that are not on the page", "CHANGED"))
+    out = json.loads(second(direct_vm, c, wid, PAGE_FEES, reply))
     assert out["drifted"] == [] and fees_of(c, wid, 2)["drift"] == "UNKNOWN"
 
 
@@ -1039,8 +1080,9 @@ def test_a_validator_may_miss_a_provision_on_two_topics_the_leader_found(direct_
 def test_the_drifted_list_is_still_exact_when_absent_meets_unclear(direct_vm, direct_deploy, direct_owner):
     """Before: DATA_SHARING was PRESENT. The leader says it is gone (REMOVED); this validator is merely unsure (UNKNOWN)."""
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
-    second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("ABSENT")))
-    serve(direct_vm, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("UNCLEAR")))
+    page = changed(PAGE1, "DATA_SHARING")
+    second(direct_vm, c, wid, page, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("ABSENT")))
+    serve(direct_vm, page, reading(Q1, {t: "SAME" for t in TOPICS}, DATA_SHARING=topic("UNCLEAR")))
     assert direct_vm.run_validator() is False
 
 
@@ -1050,3 +1092,290 @@ def test_the_8000_characters_are_counted_after_the_white_space_is_squashed(direc
     page = "Example Service Terms." + "\n" * 8100 + quote
     c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner, only_fees(quote), page)
     assert fees_of(c, wid) == {"state": "PRESENT", "quote": quote, "drift": "FIRST"}
+
+
+# -- v0.4.0: steward review -- a baseline reading may not decide later drift ---------------------------------------------------
+# The review: the first snapshot can record FEES as PRESENT or ABSENT and still pass the validators; the next reading of an
+# unchanged fee clause then said SAME or ADDED depending on that baseline. These tests pin the fix: on a page whose words
+# did not change, every baseline leads to the same drifted list.
+
+@pytest.mark.parametrize("baseline", ["PRESENT", "ABSENT", "UNCLEAR"])
+@pytest.mark.parametrize("now", ["PRESENT", "ABSENT", "UNCLEAR"])
+def test_an_unchanged_fee_clause_never_drifts_whatever_the_baseline(direct_vm, direct_deploy, direct_owner, baseline, now):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner,
+                            reading(FEES=topic(baseline, Q1["FEES"] if baseline == "PRESENT" else "")))
+    changes = {t: "SAME" for t in TOPICS}
+    reply = reading(Q1, changes, FEES=topic(now, Q1["FEES"] if now == "PRESENT" else "",
+                                            "SAME" if now == "PRESENT" and baseline == "PRESENT" else ""))
+    assert json.loads(second(direct_vm, c, wid, PAGE1, reply))["drifted"] == []
+
+
+def test_the_steward_example_absent_then_present_on_the_same_page_is_not_added(direct_vm, direct_deploy, direct_owner):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner, reading(FEES=topic("ABSENT")))
+    out = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"})))
+    assert out["drifted"] == []
+    assert fees_of(c, wid, 2) == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+
+
+def test_the_steward_example_present_then_absent_on_the_same_page_is_not_removed(direct_vm, direct_deploy, direct_owner):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    out = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS}, FEES=topic("ABSENT"))))
+    assert out["drifted"] == []
+    assert fees_of(c, wid, 2) == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+
+
+def snapshot_of(c, wid, number):
+    return watch_of(c, wid)["snapshots"][number - 1]
+
+
+def test_each_snapshot_keeps_the_page_it_was_read_from_for_the_next_one(direct_vm, direct_deploy, direct_owner):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    one_line = " ".join(PAGE1.split())
+    assert watch_of(c, wid)["page"] == one_line and snapshot_of(c, wid, 1)["page_chars"] == len(one_line)
+    assert snapshot_of(c, wid, 1)["evidence"] == {}
+    second(direct_vm, c, wid, PAGE_FEES, reading(Q2, {t: "SAME" for t in TOPICS} | {"FEES": "CHANGED"}))
+    assert watch_of(c, wid)["page"] == " ".join(PAGE_FEES.split())
+
+
+def test_a_new_watch_has_no_page_yet(direct_vm, direct_deploy, direct_owner):
+    c = deploy(direct_vm, direct_deploy, direct_owner)
+    assert watch_of(c, start(c)).get("page") is None
+
+
+@pytest.mark.parametrize("change", ["CHANGED", "SAME"])
+def test_changed_counts_only_for_words_new_to_the_page(direct_vm, direct_deploy, direct_owner, change):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    out = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS} | {"FEES": change})))
+    assert out["drifted"] == [] and fees_of(c, wid, 2)["drift"] == "SAME"
+    assert snapshot_of(c, wid, 2)["evidence"] == ({"FEES": "NO_NEW_WORDS"} if change == "CHANGED" else {})
+
+
+@pytest.mark.parametrize("change,drift", [("CHANGED", "CHANGED"), ("SAME", "SAME")])
+def test_for_new_words_the_model_decides_same_or_changed(direct_vm, direct_deploy, direct_owner, change, drift):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    out = json.loads(second(direct_vm, c, wid, PAGE_FEES, reading(Q2, {t: "SAME" for t in TOPICS} | {"FEES": change})))
+    assert out["drifted"] == (["FEES"] if drift == "CHANGED" else [])
+    assert fees_of(c, wid, 2) == {"state": "PRESENT", "quote": Q2["FEES"], "drift": drift}
+    assert snapshot_of(c, wid, 2)["evidence"] == {}
+
+
+@pytest.mark.parametrize("now", ["ABSENT", "UNCLEAR"])
+def test_old_words_still_on_the_page_keep_the_clause(direct_vm, direct_deploy, direct_owner, now):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS}, FEES=topic(now)))
+    assert fees_of(c, wid, 2) == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+    assert snapshot_of(c, wid, 2)["evidence"] == {"FEES": "OLD_WORDS_STILL_ON_PAGE"}
+
+
+@pytest.mark.parametrize("baseline", ["ABSENT", "UNCLEAR"])
+def test_words_already_on_the_previous_page_correct_the_record_to_present(direct_vm, direct_deploy, direct_owner, baseline):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner, reading(FEES=topic(baseline)))
+    second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"}))
+    assert fees_of(c, wid, 2) == {"state": "PRESENT", "quote": Q1["FEES"], "drift": "SAME"}
+    assert snapshot_of(c, wid, 2)["evidence"] == {"FEES": "WORDS_ON_PREVIOUS_PAGE"}
+    # and from then on the corrected record is what later snapshots are compared with
+    third = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS}), at=200))
+    assert third["drifted"] == []
+
+
+@pytest.mark.parametrize("baseline", ["ABSENT", "UNCLEAR"])
+def test_a_provision_with_words_new_to_the_page_is_added_after_any_baseline_without_one(direct_vm, direct_deploy, direct_owner, baseline):
+    page0 = PAGE1.replace(Q1["FEES"], "There is nothing on this here")
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner, reading(FEES=topic(baseline)), page0)
+    out = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"})))
+    assert out["drifted"] == ["FEES"] and fees_of(c, wid, 2)["drift"] == "ADDED"
+
+
+@pytest.mark.parametrize("baseline", ["PRESENT", "ABSENT"])
+def test_a_real_fee_change_is_a_drift_whatever_the_baseline(direct_vm, direct_deploy, direct_owner, baseline):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner,
+                            reading(FEES=topic(baseline, Q1["FEES"] if baseline == "PRESENT" else "")))
+    changes = {t: "SAME" for t in TOPICS if t != "FEES" or baseline == "PRESENT"}
+    if baseline == "PRESENT":
+        changes["FEES"] = "CHANGED"
+    out = json.loads(second(direct_vm, c, wid, PAGE_FEES, reading(Q2, changes)))
+    assert out["drifted"] == ["FEES"]
+
+
+def test_a_removed_clause_is_removed_when_its_old_words_are_gone(direct_vm, direct_deploy, direct_owner):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner)
+    out = json.loads(second(direct_vm, c, wid, changed(PAGE1, "FEES"), reading(Q1, {t: "SAME" for t in TOPICS}, FEES=topic("ABSENT"))))
+    assert out["drifted"] == ["FEES"] and fees_of(c, wid, 2) == {"state": "ABSENT", "quote": "", "drift": "REMOVED"}
+
+
+def test_the_third_snapshot_compares_words_with_the_second_page_not_the_first(direct_vm, direct_deploy, direct_owner):
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner, reading(FEES=topic("ABSENT")),
+                            PAGE1.replace(Q1["FEES"], "There is nothing on this here"))
+    second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"}, FEES=topic("ABSENT")))   # missed now
+    out = json.loads(second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"}), at=200))
+    assert out["drifted"] == [] and fees_of(c, wid, 3)["drift"] == "SAME"     # the words were on page 2 already
+
+
+# -- v0.4.0: the leader's page must be the page each validator fetched ---------------------------------------------------------
+
+def words_page(n, prefix="w"):
+    return " ".join("%s%04d" % (prefix, i) for i in range(n))
+
+
+def test_a_validator_accepts_the_leader_page_when_it_is_the_same(direct_vm, direct_deploy, direct_owner):
+    first_snapshot(direct_vm, direct_deploy, direct_owner)
+    assert direct_vm.run_validator(leader_result=lead(FIRST)) is True
+
+
+@pytest.mark.parametrize("bad", [None, 5, "", "two  spaces " + PAGE1, " " + PAGE1, PAGE1 + "\n"])
+def test_a_validator_refuses_a_leader_page_that_is_missing_empty_or_not_one_line(direct_vm, direct_deploy, direct_owner, bad):
+    first_snapshot(direct_vm, direct_deploy, direct_owner)
+    fake = {"state": "OK", "topics": FIRST, "page": bad}
+    assert direct_vm.run_validator(leader_result=json.dumps(fake)) is False
+
+
+def test_a_validator_refuses_a_reading_without_the_page_key(direct_vm, direct_deploy, direct_owner):
+    first_snapshot(direct_vm, direct_deploy, direct_owner)
+    assert direct_vm.run_validator(leader_result=json.dumps({"state": "OK", "topics": FIRST})) is False
+
+
+def test_a_validator_refuses_a_leader_page_longer_than_8000_characters(direct_vm, direct_deploy, direct_owner):
+    first_snapshot(direct_vm, direct_deploy, direct_owner)
+    long = " ".join(PAGE1.split()) + " " + "x" * 9000
+    fake = {"state": "OK", "topics": FIRST, "page": long}
+    assert direct_vm.run_validator(leader_result=json.dumps(fake)) is False
+
+
+def test_a_validator_refuses_a_leader_page_that_hides_a_clause(direct_vm, direct_deploy, direct_owner):
+    """A leader could store a page without the fee clause so that a later reading finds it 'new' (ADDED)."""
+    first_snapshot(direct_vm, direct_deploy, direct_owner)
+    assert direct_vm.run_validator(leader_result=lead(FIRST, PAGE1.replace(". 1. Fees. " + Q1["FEES"], ""))) is False
+
+
+def test_a_validator_refuses_a_leader_page_that_plants_a_future_clause(direct_vm, direct_deploy, direct_owner):
+    """Or store a page with a clause that is not there, so that a later real addition looks old (SAME)."""
+    first_snapshot(direct_vm, direct_deploy, direct_owner)
+    planted = PAGE1 + " We may charge a cancellation fee of 50 euros for every account closed before the end of the term."
+    assert direct_vm.run_validator(leader_result=lead(FIRST, planted)) is False
+
+
+@pytest.mark.parametrize("tail,agrees", [(0, True), (1, True), (6, False)])
+def test_a_leader_page_that_differs_at_the_end_is_judged_by_its_five_word_runs(direct_vm, direct_deploy, direct_owner, tail, agrees):
+    """A 504-word page has 500 five-word runs. A different last word changes 1 run on each side (2 of 501 differ: 0.4
+    percent); six different last words change 6 runs on each side (12 of 506 differ: 2.4 percent)."""
+    page = words_page(504)
+    quote = "w0000 w0001 w0002"
+    c = deploy(direct_vm, direct_deploy, direct_owner)
+    wid = start(c)
+    serve(direct_vm, page, only_fees(quote))
+    snap(c, wid)
+    words = page.split()
+    leader_page = " ".join(words[:len(words) - tail] + ["y%04d" % i for i in range(tail)])
+    assert direct_vm.run_validator(leader_result=lead(only_fees(quote), leader_page)) is agrees
+
+
+def test_the_one_percent_boundary_is_inclusive(direct_vm, direct_deploy, direct_owner):
+    """200 distinct five-word runs in the union with exactly 2 differing is 1 percent: accepted; 3 of 200 is not."""
+    page = words_page(199 + 4)                  # 199 runs
+    quote = "w0000 w0001 w0002"
+    c = deploy(direct_vm, direct_deploy, direct_owner)
+    wid = start(c)
+    serve(direct_vm, page, only_fees(quote))
+    snap(c, wid)
+    one_more = page + " extra0"                 # adds exactly one run: union 200, difference 1
+    assert direct_vm.run_validator(leader_result=lead(only_fees(quote), one_more)) is True
+    two_more = page + " extra0 extra1"          # adds two runs: union 201, difference 2 -> 200 <= 201: accepted
+    assert direct_vm.run_validator(leader_result=lead(only_fees(quote), two_more)) is True
+    three_more = page + " extra0 extra1 extra2"  # three runs: union 202, difference 3 -> 300 > 202: refused
+    assert direct_vm.run_validator(leader_result=lead(only_fees(quote), three_more)) is False
+
+
+def test_a_validator_compares_drift_on_its_own_page_with_the_stored_page(direct_vm, direct_deploy, direct_owner):
+    """Validators of the second snapshot bind both readings with the same stored page: different baselines agree."""
+    c, wid = first_snapshot(direct_vm, direct_deploy, direct_owner, reading(FEES=topic("ABSENT")))
+    second(direct_vm, c, wid, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"}))      # leader: FEES now found
+    serve(direct_vm, PAGE1, reading(Q1, {t: "SAME" for t in TOPICS if t != "FEES"}, FEES=topic("ABSENT")))   # validator: still not
+    assert direct_vm.run_validator() is True
+
+
+def leader_check(vm, deploy_fn, owner, page, leader_page):
+    """First snapshot of `page`, then: does a validator accept a leader who says it read `leader_page`?"""
+    return leader_checker(vm, deploy_fn, owner, page)(leader_page)
+
+
+def leader_checker(vm, deploy_fn, owner, page):
+    """One contract per test: take the first snapshot of `page`, then ask about as many leader pages as needed."""
+    quote = " ".join(page.split()[:3])
+    c = deploy(vm, deploy_fn, owner)
+    wid = start(c)
+    serve(vm, page, only_fees(quote))
+    snap(c, wid)
+    return lambda leader_page: vm.run_validator(leader_result=lead(only_fees(quote), leader_page))
+
+
+def swapped(page, at):
+    words = page.split()
+    words[at], words[at + 1] = words[at + 1], words[at]
+    return " ".join(words)
+
+
+def test_two_swapped_words_in_a_1198_word_page_are_within_one_percent(direct_vm, direct_deploy, direct_owner):
+    """Swapping two words changes the 6 five-word runs that touch them on each side: 12 of 1200 differ, exactly 1 percent."""
+    page = words_page(1198)
+    assert leader_check(direct_vm, direct_deploy, direct_owner, page, swapped(page, 600)) is True
+
+
+def test_two_swapped_words_in_a_1100_word_page_are_not(direct_vm, direct_deploy, direct_owner):
+    """The same swap in a 1100-word page: 12 of 1102 differ, more than 1 percent."""
+    page = words_page(1100)
+    assert leader_check(direct_vm, direct_deploy, direct_owner, page, swapped(page, 550)) is False
+
+
+def test_the_one_percent_also_holds_when_the_leader_page_is_the_shorter_one(direct_vm, direct_deploy, direct_owner):
+    check = leader_checker(direct_vm, direct_deploy, direct_owner, words_page(203) + " extra0 extra1")   # 201 runs
+    assert check(words_page(203)) is True                     # 2 of 201 differ
+    assert check(words_page(202)) is False                    # 3 of 201 differ
+
+
+def test_a_short_page_must_match_word_for_word(direct_vm, direct_deploy, direct_owner):
+    check = leader_checker(direct_vm, direct_deploy, direct_owner, "Fees apply to plans")       # four words: no five-word run
+    assert check("Fees apply to plans") is True
+    assert check("Fees apply to cars") is False
+
+
+def test_a_leader_page_that_differs_only_in_case_is_the_same_page(direct_vm, direct_deploy, direct_owner):
+    page = words_page(300)
+    assert leader_check(direct_vm, direct_deploy, direct_owner, page, page.upper()) is True
+
+
+def test_a_leader_page_over_8000_characters_is_refused_even_when_it_is_close(direct_vm, direct_deploy, direct_owner):
+    page = words_page(1333)                                   # 7997 characters: read whole
+    assert len(page) == 7997
+    check = leader_checker(direct_vm, direct_deploy, direct_owner, page)
+    assert check(page + " www") is False                      # 8001 characters, 1 run more of 1330
+    assert check(page + " ww") is True                        # 8000 characters
+
+
+def test_a_validator_judges_the_drift_that_will_be_stored_on_the_leader_page(direct_vm, direct_deploy, direct_owner):
+    """The stored drift is worked out on the leader's page. A leader page that lost the stored fee words (one word changed:
+    10 of 1201 runs, inside the 1 percent) would turn an unchanged clause into REMOVED; the validator, whose own page still
+    has the words, sees SAME, so it refuses."""
+    page = words_page(1200)
+    quote = "w0600 w0601 w0602"
+    absent = {t: topic("ABSENT") for t in TOPICS}
+    c = deploy(direct_vm, direct_deploy, direct_owner)
+    wid = start(c)
+    serve(direct_vm, page, dict(absent, FEES=topic("PRESENT", quote)))
+    snap(c, wid)
+    set_time(direct_vm, 100)
+    serve(direct_vm, page, absent)                                   # FEES not found now; its words are still on the page
+    assert json.loads(snap(c, wid))["drifted"] == []
+    leader_page = page.replace("w0601", "x0601")
+    assert direct_vm.run_validator(leader_result=lead(absent, leader_page)) is False
+    assert direct_vm.run_validator(leader_result=lead(absent, page)) is True
+
+
+def test_a_page_cut_right_after_a_word_is_still_one_clean_line(direct_vm, direct_deploy, direct_owner):
+    """The 8000th character is a space: the stored page has no trailing space, so validators accept it as one line."""
+    page = "a" * 7999 + " You pay 10 euros per month for the Plus plan"
+    c = deploy(direct_vm, direct_deploy, direct_owner)
+    wid = start(c)
+    serve(direct_vm, page, only_fees("a" * 20))
+    assert json.loads(snap(c, wid))["number"] == 1
+    assert watch_of(c, wid)["page"] == "a" * 7999
+    assert direct_vm.run_validator() is True
